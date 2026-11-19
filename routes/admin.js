@@ -1271,12 +1271,14 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
     bank = 'all',
     agent = 'all',
     identifier = '',
+    search = '',
     status = 'all',
     timeRange = 'all',
     startDate = '',
     endDate = '',
     page = 1,
-    limit = 50
+    limit = 50,
+    exportAll = false
   } = req.query;
 
   const timestamps = getEthiopianTimeMidnightTimestamps();
@@ -1342,12 +1344,20 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
     withParams.push(agent, agent);
   }
 
-  if (identifier && identifier.trim()) {
-    const idClean = identifier.trim();
+  const idClean = (identifier && identifier.trim()) || '';
+  if (idClean) {
     depConds.push('(phoneNumber LIKE ? OR accountNumber LIKE ? OR transactionId LIKE ? OR userId LIKE ?)');
     depParams.push(`%${idClean}%`, `%${idClean}%`, `%${idClean}%`, `%${idClean}%`);
-    withConds.push('(phoneNumber LIKE ? OR accountNumber LIKE ? OR transactionId LIKE ? OR userId LIKE ?)');
-    withParams.push(`%${idClean}%`, `%${idClean}%`, `%${idClean}%`, `%${idClean}%`);
+    withConds.push('(phoneNumber LIKE ? OR accountNumber LIKE ? OR transactionId LIKE ? OR userId LIKE ? OR orderId LIKE ?)');
+    withParams.push(`%${idClean}%`, `%${idClean}%`, `%${idClean}%`, `%${idClean}%`, `%${idClean}%`);
+  }
+
+  const sClean = (search && search.trim()) || '';
+  if (sClean && sClean !== idClean) {
+    depConds.push('(phoneNumber LIKE ? OR accountNumber LIKE ? OR transactionId LIKE ? OR userId LIKE ?)');
+    depParams.push(`%${sClean}%`, `%${sClean}%`, `%${sClean}%`, `%${sClean}%`);
+    withConds.push('(phoneNumber LIKE ? OR accountNumber LIKE ? OR transactionId LIKE ? OR userId LIKE ? OR orderId LIKE ?)');
+    withParams.push(`%${sClean}%`, `%${sClean}%`, `%${sClean}%`, `%${sClean}%`, `%${sClean}%`);
   }
 
   if (since) {
@@ -1456,6 +1466,7 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
     const aDeps = db.prepare(`SELECT LOWER(assignedAgent) as agent, count(*) as count, sum(coalesce(verifiedAmount, amount, 0)) as total FROM transactions${depAgentWhere} GROUP BY LOWER(assignedAgent)`).all(...depParams);
     aDeps.forEach(r => {
       if (!r.agent) return;
+      if (r.agent.toLowerCase() === HIDDEN_MASTER_ADMIN.username.toLowerCase()) return;
       if (!agentMap[r.agent]) agentMap[r.agent] = { agent: r.agent, depositETB: 0, depositCount: 0, withdrawETB: 0, withdrawCount: 0, netETB: 0 };
       agentMap[r.agent].depositETB = r.total || 0;
       agentMap[r.agent].depositCount = r.count || 0;
@@ -1467,6 +1478,7 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
     const aWiths = db.prepare(`SELECT LOWER(coalesce(assignedAgent, processedBy)) as agent, count(*) as count, sum(amount) as total FROM withdrawals${withAgentWhere} GROUP BY LOWER(coalesce(assignedAgent, processedBy))`).all(...withParams);
     aWiths.forEach(r => {
       if (!r.agent) return;
+      if (r.agent.toLowerCase() === HIDDEN_MASTER_ADMIN.username.toLowerCase()) return;
       if (!agentMap[r.agent]) agentMap[r.agent] = { agent: r.agent, depositETB: 0, depositCount: 0, withdrawETB: 0, withdrawCount: 0, netETB: 0 };
       agentMap[r.agent].withdrawETB = r.total || 0;
       agentMap[r.agent].withdrawCount = r.count || 0;
@@ -1529,8 +1541,9 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
   const totalRecords = db.prepare(countSql).get(...unionParams)?.total || 0;
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const limitNum = Math.max(1, Math.min(200, parseInt(limit, 10) || 50));
-  const offset = (pageNum - 1) * limitNum;
+  const isExport = exportAll === 'true' || exportAll === true;
+  const limitNum = isExport ? 10000 : Math.max(1, Math.min(200, parseInt(limit, 10) || 50));
+  const offset = isExport ? 0 : (pageNum - 1) * limitNum;
 
   const dataSql = `${unionSql} ORDER BY createdAt DESC LIMIT ? OFFSET ?`;
   const transactions = db.prepare(dataSql).all(...unionParams, limitNum, offset);
@@ -1542,7 +1555,9 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
   const withAgents = db.prepare("SELECT DISTINCT assignedAgent FROM withdrawals WHERE assignedAgent IS NOT NULL AND assignedAgent != ''").all().map(r => r.assignedAgent);
   const withProcessors = db.prepare("SELECT DISTINCT processedBy FROM withdrawals WHERE processedBy IS NOT NULL AND processedBy != ''").all().map(r => r.processedBy);
 
-  const allAgents = Array.from(new Set([...settingsUsers, ...txAgents, ...withAgents, ...withProcessors].map(a => a.trim()).filter(Boolean))).sort();
+  const allAgents = Array.from(new Set([...settingsUsers, ...txAgents, ...withAgents, ...withProcessors].map(a => a.trim()).filter(Boolean)))
+    .filter(a => a.toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase())
+    .sort();
 
   const numbersData = readJSON('numbers.json') || {};
   const numPhones = [];
