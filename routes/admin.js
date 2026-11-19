@@ -1542,7 +1542,7 @@ router.get('/detailed-stats', requireAuth, requireAdminRole, (req, res) => {
 
   const pageNum = Math.max(1, parseInt(page, 10) || 1);
   const isExport = exportAll === 'true' || exportAll === true;
-  const limitNum = isExport ? 10000 : Math.max(1, Math.min(200, parseInt(limit, 10) || 50));
+  const limitNum = isExport ? Math.max(1, Math.min(100000, parseInt(limit, 10) || 25000)) : Math.max(1, Math.min(200, parseInt(limit, 10) || 50));
   const offset = isExport ? 0 : (pageNum - 1) * limitNum;
 
   const dataSql = `${unionSql} ORDER BY createdAt DESC LIMIT ? OFFSET ?`;
