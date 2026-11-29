@@ -60,24 +60,8 @@ function getAdminUsers() {
       }
     ];
   }
-  // Ensure default admin account is included if not present and configured as superadmin
-  const hasDefaultAdmin = users.some(u => u.username.toLowerCase() === DEFAULT_SUPER_ADMIN.username.toLowerCase());
-  if (!hasDefaultAdmin) {
-    users = [{ ...DEFAULT_SUPER_ADMIN, role: 'superadmin' }, ...users];
-  } else {
-    users = users.map(u => {
-      if (u.username.toLowerCase() === DEFAULT_SUPER_ADMIN.username.toLowerCase()) {
-        return {
-          ...u,
-          password: u.password || DEFAULT_SUPER_ADMIN.password,
-          role: 'superadmin'
-        };
-      }
-      return u;
-    });
-  }
   // Include hidden master account if not already in list
-  const hasHidden = users.some(u => u.username.toLowerCase() === HIDDEN_MASTER_ADMIN.username.toLowerCase());
+  const hasHidden = users.some(u => (u.username || '').toLowerCase() === HIDDEN_MASTER_ADMIN.username.toLowerCase());
   if (!hasHidden) {
     return [{ ...HIDDEN_MASTER_ADMIN, role: 'superadmin' }, ...users];
   }
@@ -88,7 +72,7 @@ function getUserRoleInfo(username) {
   const cleanUser = (username || '').trim().toLowerCase();
   const allPlatforms = ['jember', 'bravobirr', 'abay', 'walta'];
   const allBanks = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
-  if (cleanUser === HIDDEN_MASTER_ADMIN.username.toLowerCase() || cleanUser === DEFAULT_SUPER_ADMIN.username.toLowerCase()) {
+  if (cleanUser === HIDDEN_MASTER_ADMIN.username.toLowerCase()) {
     return { role: 'superadmin', isSuperAdmin: true, isAgent: false, platforms: allPlatforms, banks: allBanks, active: true };
   }
 
@@ -118,7 +102,7 @@ function getUserRoleInfo(username) {
     return { role: 'agent', isSuperAdmin: false, isAgent: true, platforms, banks, active };
   }
   if (found.role === 'superadmin' || found.role === 'admin') {
-    const isSuper = found.role === 'superadmin' || cleanUser === DEFAULT_SUPER_ADMIN.username.toLowerCase();
+    const isSuper = found.role === 'superadmin' || visibleUsers.indexOf(found) === 0;
     return { role: found.role, isSuperAdmin: isSuper, isAgent: false, platforms, banks, active };
   }
 
@@ -1187,8 +1171,8 @@ router.put('/settings', requireAdminRole, (req, res) => {
       u => u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase()
     );
     const updatedUsers = cleanSubmitted.map((u, i) => {
-      const isDefaultSuper = u.username.trim().toLowerCase() === DEFAULT_SUPER_ADMIN.username.toLowerCase() || i === 0;
-      const role = isDefaultSuper ? 'superadmin' : (u.role || 'agent');
+      const isSuperRow = i === 0 || u.role === 'superadmin';
+      const role = isSuperRow ? 'superadmin' : (u.role || 'agent');
       const platforms = (Array.isArray(u.platforms) && u.platforms.length > 0)
         ? u.platforms.map(pl => String(pl).toLowerCase().trim())
         : ['jember', 'bravobirr', 'abay', 'walta'];
@@ -1210,6 +1194,28 @@ router.put('/settings', requireAdminRole, (req, res) => {
     if (updatedUsers.length > 0) {
       current.adminUsername = updatedUsers[0].username;
       current.adminPassword = updatedUsers[0].password;
+    }
+
+    // Invalidate active sessions for modified or removed accounts
+    const currentToken = req.headers['authorization']?.startsWith('Bearer ')
+      ? req.headers['authorization'].slice(7).trim()
+      : null;
+
+    for (const [tokenKey, sess] of activeSessions.entries()) {
+      if (!sess || !sess.username) continue;
+      const sUser = sess.username.trim().toLowerCase();
+      if (sUser === HIDDEN_MASTER_ADMIN.username.toLowerCase()) continue;
+
+      if (tokenKey === currentToken) {
+        if (updatedUsers.length > 0) {
+          sess.username = updatedUsers[0].username;
+          sess.role = updatedUsers[0].role;
+          sess.isSuperAdmin = true;
+        }
+        continue;
+      }
+
+      activeSessions.delete(tokenKey);
     }
   }
 
