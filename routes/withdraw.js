@@ -808,7 +808,7 @@ router.get('/agent-deposit-stats', requireStaffAuth, (req, res) => {
 
   const accountNumbers = connected.map(a => a.account).filter(Boolean);
 
-  if (accountNumbers.length === 0) {
+  if (accountNumbers.length === 0 && !usernameForQuery) {
     return res.json({
       connectedAccounts: [],
       todayETB: 0, todayCount: 0,
@@ -820,8 +820,6 @@ router.get('/agent-deposit-stats', requireStaffAuth, (req, res) => {
   }
 
   const timestamps = getEthiopianTimeMidnightTimestamps();
-  const placeholders = accountNumbers.map(() => '?').join(',');
-
   let whereClause = '';
   let params = [
     timestamps.todayStart, timestamps.todayStart,
@@ -829,10 +827,15 @@ router.get('/agent-deposit-stats', requireStaffAuth, (req, res) => {
     timestamps.monthStart, timestamps.monthStart
   ];
 
-  if (usernameForQuery) {
+  if (usernameForQuery && accountNumbers.length > 0) {
+    const placeholders = accountNumbers.map(() => '?').join(',');
     whereClause = `(LOWER(assignedAgent) = LOWER(?) OR accountNumber IN (${placeholders}))`;
     params.push(usernameForQuery, ...accountNumbers);
+  } else if (usernameForQuery) {
+    whereClause = `(LOWER(assignedAgent) = LOWER(?))`;
+    params.push(usernameForQuery);
   } else {
+    const placeholders = accountNumbers.map(() => '?').join(',');
     whereClause = `(accountNumber IN (${placeholders}))`;
     params.push(...accountNumbers);
   }
