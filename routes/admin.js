@@ -252,7 +252,7 @@ function writeJSON(file, data) {
   fs.writeFileSync(path.join(dataDir, file), JSON.stringify(data, null, 2));
 }
 
-const { getAllTxs, getStats, expireAllOldPendingTxs, getTxById, updateTxStatus, db } = require('../db');
+const { getAllTxs, getStats, expireAllOldPendingTxs, getTxById, updateTxStatus, db, migrateAgentUsername } = require('../db');
 
 function updateExpiredTransactions() {
   expireAllOldPendingTxs();
@@ -944,6 +944,7 @@ router.get('/settings', requireAdminRole, (req, res) => {
   const allBanks = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
   const adminUsersWithBanks = visibleUsers.map(u => ({
     ...u,
+    _origUsername: u.username,
     banks: (Array.isArray(u.banks) && u.banks.length > 0) ? u.banks : allBanks
   }));
 
@@ -1168,8 +1169,73 @@ router.put('/settings', requireAdminRole, (req, res) => {
   if (isSuper && Array.isArray(req.body.adminUsers)) {
     const allBanks = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
     const cleanSubmitted = req.body.adminUsers.filter(
-      u => u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase()
+      u => u && u.username && u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase()
     );
+
+    // Detect username changes / renames
+    const prevVisibleUsers = (current.adminUsers || []).filter(
+      u => u && u.username && u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase()
+    );
+
+    const renames = [];
+    const handledOld = new Set();
+    const handledNew = new Set();
+
+    // 1. Explicit _origUsername provided by frontend
+    for (const sub of cleanSubmitted) {
+      const orig = String(sub._origUsername || sub.origUsername || '').trim();
+      const curr = String(sub.username || '').trim();
+      if (orig && curr && orig.toLowerCase() !== curr.toLowerCase()) {
+        renames.push({ oldName: orig, newName: curr });
+        handledOld.add(orig.toLowerCase());
+        handledNew.add(curr.toLowerCase());
+      }
+    }
+
+    // 2. Position-based / diff-based fallback detection
+    if (prevVisibleUsers.length === cleanSubmitted.length) {
+      for (let i = 0; i < prevVisibleUsers.length; i++) {
+        const oldU = String(prevVisibleUsers[i].username || '').trim();
+        const newU = String(cleanSubmitted[i].username || '').trim();
+        if (oldU && newU && oldU.toLowerCase() !== newU.toLowerCase()) {
+          if (!handledOld.has(oldU.toLowerCase()) && !handledNew.has(newU.toLowerCase())) {
+            renames.push({ oldName: oldU, newName: newU });
+            handledOld.add(oldU.toLowerCase());
+            handledNew.add(newU.toLowerCase());
+          }
+        }
+      }
+    } else {
+      const missingOld = prevVisibleUsers.filter(u => u && u.username && !cleanSubmitted.some(s => s && s.username && String(s.username).trim().toLowerCase() === String(u.username).trim().toLowerCase()));
+      const addedNew = cleanSubmitted.filter(s => s && s.username && !prevVisibleUsers.some(u => u && u.username && String(u.username).trim().toLowerCase() === String(s.username).trim().toLowerCase()));
+      if (missingOld.length === 1 && addedNew.length === 1) {
+        const oldU = String(missingOld[0].username).trim();
+        const newU = String(addedNew[0].username).trim();
+        if (!handledOld.has(oldU.toLowerCase()) && !handledNew.has(newU.toLowerCase())) {
+          renames.push({ oldName: oldU, newName: newU });
+          handledOld.add(oldU.toLowerCase());
+          handledNew.add(newU.toLowerCase());
+        }
+      }
+    }
+
+    // Execute migrations for all detected renames
+    for (const { oldName, newName } of renames) {
+      console.log(`[Admin Settings] Renaming account '${oldName}' -> '${newName}' and migrating all records/limits...`);
+      try {
+        migrateAgentUsername(oldName, newName);
+      } catch (err) {
+        console.error(`[Admin Settings] Migration error for '${oldName}' -> '${newName}':`, err.message);
+      }
+
+      // Update in-memory sessions for the renamed account
+      for (const [tKey, sess] of activeSessions.entries()) {
+        if (sess && sess.username && String(sess.username).trim().toLowerCase() === oldName.toLowerCase()) {
+          sess.username = newName;
+        }
+      }
+    }
+
     const updatedUsers = cleanSubmitted.map((u, i) => {
       const isSuperRow = i === 0 || u.role === 'superadmin';
       const role = isSuperRow ? 'superadmin' : (u.role || 'agent');
@@ -1231,6 +1297,7 @@ router.put('/settings', requireAdminRole, (req, res) => {
         .filter(u => u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase())
         .map(u => ({
           ...u,
+          _origUsername: u.username,
           active: u.active !== false && u.isActive !== false,
           platforms: (Array.isArray(u.platforms) && u.platforms.length > 0)
             ? u.platforms.map(pl => String(pl).toLowerCase())
