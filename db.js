@@ -596,16 +596,16 @@ function getWithdrawalStats(platform = 'all', timestamps = {}, { assignedAgent =
       COUNT(CASE WHEN status = 'completed' ${timeFilterClause} THEN 1 END) as completedCount,
       COUNT(CASE WHEN status = 'rejected' ${timeFilterClause} THEN 1 END) as rejectedCount,
       SUM(CASE WHEN status = 'completed' THEN amount ELSE 0 END) as totalPaidETB,
-      SUM(CASE WHEN status = 'completed' AND processedAt >= ${todayStart} THEN amount ELSE 0 END) as todayPaidETB,
-      SUM(CASE WHEN status = 'completed' AND processedAt >= ${yesterdayStart} AND processedAt <= ${yesterdayEnd} THEN amount ELSE 0 END) as yesterdayPaidETB,
-      SUM(CASE WHEN status = 'completed' AND processedAt >= ${weekStart} THEN amount ELSE 0 END) as weekPaidETB,
-      SUM(CASE WHEN status = 'completed' AND processedAt >= ${lastWeekStart} AND processedAt <= ${lastWeekEnd} THEN amount ELSE 0 END) as lastWeekPaidETB,
-      SUM(CASE WHEN status = 'completed' AND processedAt >= ${monthStart} THEN amount ELSE 0 END) as monthPaidETB,
-      COUNT(CASE WHEN status = 'completed' AND processedAt >= ${todayStart} THEN 1 END) as todayCount,
-      COUNT(CASE WHEN status = 'completed' AND processedAt >= ${yesterdayStart} AND processedAt <= ${yesterdayEnd} THEN 1 END) as yesterdayCount,
-      COUNT(CASE WHEN status = 'completed' AND processedAt >= ${weekStart} THEN 1 END) as weekCount,
-      COUNT(CASE WHEN status = 'completed' AND processedAt >= ${lastWeekStart} AND processedAt <= ${lastWeekEnd} THEN 1 END) as lastWeekCount,
-      COUNT(CASE WHEN status = 'completed' AND processedAt >= ${monthStart} THEN 1 END) as monthCount
+      SUM(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${todayStart} THEN amount ELSE 0 END) as todayPaidETB,
+      SUM(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${yesterdayStart} AND COALESCE(processedAt, createdAt) <= ${yesterdayEnd} THEN amount ELSE 0 END) as yesterdayPaidETB,
+      SUM(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${weekStart} THEN amount ELSE 0 END) as weekPaidETB,
+      SUM(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${lastWeekStart} AND COALESCE(processedAt, createdAt) <= ${lastWeekEnd} THEN amount ELSE 0 END) as lastWeekPaidETB,
+      SUM(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${monthStart} THEN amount ELSE 0 END) as monthPaidETB,
+      COUNT(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${todayStart} THEN 1 END) as todayCount,
+      COUNT(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${yesterdayStart} AND COALESCE(processedAt, createdAt) <= ${yesterdayEnd} THEN 1 END) as yesterdayCount,
+      COUNT(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${weekStart} THEN 1 END) as weekCount,
+      COUNT(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${lastWeekStart} AND COALESCE(processedAt, createdAt) <= ${lastWeekEnd} THEN 1 END) as lastWeekCount,
+      COUNT(CASE WHEN status = 'completed' AND COALESCE(processedAt, createdAt) >= ${monthStart} THEN 1 END) as monthCount
     FROM withdrawals${whereClause}
   `;
 
@@ -631,6 +631,104 @@ function getWithdrawalStats(platform = 'all', timestamps = {}, { assignedAgent =
   };
 }
 
+function migrateAgentUsername(oldUsername, newUsername) {
+  if (!oldUsername || !newUsername) return { migrated: false };
+  const oldNorm = String(oldUsername).trim().toLowerCase();
+  const newNorm = String(newUsername).trim();
+  if (!oldNorm || !newNorm || oldNorm === newNorm.toLowerCase()) {
+    return { migrated: false };
+  }
+
+  console.log(`[Agent Migration] Migrating agent records from '${oldUsername}' to '${newUsername}'...`);
+
+  let withdrawalsUpdated = 0;
+  let transactionsUpdated = 0;
+
+  try {
+    const res1 = db.prepare(`UPDATE withdrawals SET assignedAgent = ? WHERE LOWER(assignedAgent) = ?`).run(newNorm, oldNorm);
+    const res2 = db.prepare(`UPDATE withdrawals SET processedBy = ? WHERE LOWER(processedBy) = ?`).run(newNorm, oldNorm);
+    withdrawalsUpdated = (res1.changes || 0) + (res2.changes || 0);
+  } catch (err) {
+    console.error(`[Agent Migration] Error updating withdrawals table:`, err.message);
+  }
+
+  try {
+    const res3 = db.prepare(`UPDATE transactions SET assignedAgent = ? WHERE LOWER(assignedAgent) = ?`).run(newNorm, oldNorm);
+    transactionsUpdated = res3.changes || 0;
+  } catch (err) {
+    console.error(`[Agent Migration] Error updating transactions table:`, err.message);
+  }
+
+  // Update bank_accounts.json
+  try {
+    const bankFile = path.join(dataDir, 'bank_accounts.json');
+    if (fs.existsSync(bankFile)) {
+      const bData = JSON.parse(fs.readFileSync(bankFile, 'utf8'));
+      let bModified = false;
+
+      for (const [p, pData] of Object.entries(bData)) {
+        if (p === 'agentLimits' || p === 'bankStatus' || typeof pData !== 'object' || !pData) continue;
+        for (const [bank, bList] of Object.entries(pData)) {
+          if (!Array.isArray(bList)) continue;
+          for (const item of bList) {
+            if (item && item.connectedAgent && String(item.connectedAgent).trim().toLowerCase() === oldNorm) {
+              item.connectedAgent = newNorm;
+              bModified = true;
+            }
+          }
+        }
+      }
+
+      if (bData.agentLimits && typeof bData.agentLimits === 'object') {
+        for (const key of Object.keys(bData.agentLimits)) {
+          if (key.trim().toLowerCase() === oldNorm) {
+            bData.agentLimits[newNorm] = bData.agentLimits[key];
+            delete bData.agentLimits[key];
+            bModified = true;
+          }
+        }
+      }
+
+      if (bModified) {
+        fs.writeFileSync(bankFile, JSON.stringify(bData, null, 2));
+        console.log(`[Agent Migration] Updated bank_accounts.json for '${newNorm}'`);
+      }
+    }
+  } catch (err) {
+    console.error(`[Agent Migration] Error updating bank_accounts.json:`, err.message);
+  }
+
+  // Update numbers.json
+  try {
+    const numFile = path.join(dataDir, 'numbers.json');
+    if (fs.existsSync(numFile)) {
+      const nData = JSON.parse(fs.readFileSync(numFile, 'utf8'));
+      let nModified = false;
+
+      for (const [p, pVal] of Object.entries(nData)) {
+        const list = Array.isArray(pVal) ? pVal : (Array.isArray(pVal?.numbers) ? pVal.numbers : null);
+        if (list) {
+          for (const item of list) {
+            if (item && item.connectedAgent && String(item.connectedAgent).trim().toLowerCase() === oldNorm) {
+              item.connectedAgent = newNorm;
+              nModified = true;
+            }
+          }
+        }
+      }
+
+      if (nModified) {
+        fs.writeFileSync(numFile, JSON.stringify(nData, null, 2));
+        console.log(`[Agent Migration] Updated numbers.json for '${newNorm}'`);
+      }
+    }
+  } catch (err) {
+    console.error(`[Agent Migration] Error updating numbers.json:`, err.message);
+  }
+
+  return { migrated: true, withdrawalsUpdated, transactionsUpdated };
+}
+
 module.exports = {
   db,
   saveTx,
@@ -649,4 +747,5 @@ module.exports = {
   updateWithdrawalStatus,
   getAllWithdrawals,
   getWithdrawalStats,
+  migrateAgentUsername,
 };
