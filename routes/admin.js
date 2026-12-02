@@ -3,6 +3,7 @@ const router = express.Router();
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const {
   setAgentLimit,
   getAgentLimit,
@@ -139,9 +140,85 @@ function requireAdminRole(req, res, next) {
   next();
 }
 
+// ─── Cloudflare Turnstile Helpers ─────────────────────────────────────────────
+function getTurnstileConfig(settingsObj = null) {
+  const settings = settingsObj || readJSON('settings.json') || {};
+  const siteKey = String(settings.turnstileSiteKey || process.env.TURNSTILE_SITE_KEY || '').trim();
+  const secretKey = String(settings.turnstileSecretKey || process.env.TURNSTILE_SECRET_KEY || '').trim();
+  const rawEnabled = settings.turnstileEnabled !== undefined
+    ? Boolean(settings.turnstileEnabled)
+    : Boolean(siteKey && secretKey);
+  return {
+    enabled: Boolean(rawEnabled && siteKey && secretKey),
+    rawEnabled,
+    siteKey,
+    secretKey
+  };
+}
+
+function verifyTurnstileToken(token, secretKey, remoteip) {
+  return new Promise((resolve) => {
+    if (!token || !secretKey) {
+      return resolve({ success: false, 'error-codes': ['missing-input'] });
+    }
+    const payload = JSON.stringify({
+      secret: secretKey,
+      response: String(token),
+      ...(remoteip ? { remoteip: String(remoteip) } : {})
+    });
+
+    const req = https.request({
+      hostname: 'challenges.cloudflare.com',
+      path: '/turnstile/v0/siteverify',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      },
+      timeout: 10000
+    }, (res) => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(body);
+          resolve(parsed);
+        } catch {
+          resolve({ success: false, 'error-codes': ['invalid-json-response'] });
+        }
+      });
+    });
+
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ success: false, 'error-codes': ['timeout'] });
+    });
+
+    req.on('error', (err) => {
+      console.error('[Turnstile] Verification request error:', err.message);
+      resolve({ success: false, 'error-codes': ['network-error'] });
+    });
+
+    req.write(payload);
+    req.end();
+  });
+}
+
 // ─── AUTH ROUTES (no auth required) ──────────────────────────────────────────
-router.post('/login', (req, res) => {
-  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+router.get('/login-config', (req, res) => {
+  const cfg = getTurnstileConfig();
+  res.json({
+    turnstileEnabled: cfg.enabled,
+    turnstileSiteKey: cfg.enabled ? cfg.siteKey : ''
+  });
+});
+
+router.post('/login', async (req, res) => {
+  const ip = req.headers['cf-connecting-ip']
+    || (req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null)
+    || req.ip
+    || req.socket.remoteAddress
+    || 'unknown';
   const now = Date.now();
 
   // Check lockout
@@ -149,6 +226,20 @@ router.post('/login', (req, res) => {
   if (track.lockedUntil > now) {
     const wait = Math.ceil((track.lockedUntil - now) / 1000);
     return res.status(429).json({ error: `Too many attempts. Try again in ${wait}s.` });
+  }
+
+  // Verify Cloudflare Turnstile if enabled and configured
+  const turnstileCfg = getTurnstileConfig();
+  if (turnstileCfg.enabled) {
+    const turnstileToken = (req.body && (req.body.turnstileToken || req.body['cf-turnstile-response'])) || '';
+    if (!turnstileToken) {
+      return res.status(400).json({ error: 'Please complete the "Verify you are human" check.' });
+    }
+    const verifyRes = await verifyTurnstileToken(turnstileToken, turnstileCfg.secretKey, ip !== 'unknown' ? ip : null);
+    if (!verifyRes || verifyRes.success !== true) {
+      console.warn(`[Turnstile] Failed verification from ${ip}:`, verifyRes && verifyRes['error-codes']);
+      return res.status(403).json({ error: 'Human verification failed. Please try again.' });
+    }
   }
 
   const cleanUsername = ((req.body && req.body.username) || '').trim().toLowerCase();
@@ -948,6 +1039,9 @@ router.get('/settings', requireAdminRole, (req, res) => {
     banks: (Array.isArray(u.banks) && u.banks.length > 0) ? u.banks : allBanks
   }));
 
+  const isSuper = req.adminSession && req.adminSession.isSuperAdmin;
+  const turnstileCfg = getTurnstileConfig();
+
   res.json({
     platform: p,
     siteName: platformConfig.siteName,
@@ -962,7 +1056,10 @@ router.get('/settings', requireAdminRole, (req, res) => {
     bankVerificationMethod: platformConfig.bankVerificationMethod || 'copy_paste',
     bankVerificationMethods: platformConfig.bankVerificationMethods || {},
     adminUsers: adminUsersWithBanks,
-    whitelistedIPs: settings.whitelistedIPs || []
+    whitelistedIPs: settings.whitelistedIPs || [],
+    turnstileEnabled: turnstileCfg.rawEnabled,
+    turnstileSiteKey: turnstileCfg.siteKey || '',
+    turnstileSecretKey: isSuper ? (turnstileCfg.secretKey || '') : ''
   });
 });
 
@@ -1160,9 +1257,21 @@ router.put('/settings', requireAdminRole, (req, res) => {
     Object.assign(current.platforms[p].bankVerificationMethods, req.body.bankVerificationMethods);
   }
 
-  // Global settings (whitelistedIPs and adminUsers)
+  // Global settings (whitelistedIPs, Turnstile, and adminUsers)
   if (Array.isArray(req.body.whitelistedIPs)) {
     current.whitelistedIPs = req.body.whitelistedIPs;
+  }
+
+  if (isSuper) {
+    if (req.body.turnstileEnabled !== undefined) {
+      current.turnstileEnabled = Boolean(req.body.turnstileEnabled);
+    }
+    if (req.body.turnstileSiteKey !== undefined) {
+      current.turnstileSiteKey = String(req.body.turnstileSiteKey || '').trim();
+    }
+    if (req.body.turnstileSecretKey !== undefined) {
+      current.turnstileSecretKey = String(req.body.turnstileSecretKey || '').trim();
+    }
   }
 
   // If Super Admin, allow adminUsers update
@@ -1287,6 +1396,7 @@ router.put('/settings', requireAdminRole, (req, res) => {
 
   writeJSON('settings.json', current);
 
+  const updatedTurnstileCfg = getTurnstileConfig(current);
   res.json({
     success: true,
     platform: p,
@@ -1303,7 +1413,10 @@ router.put('/settings', requireAdminRole, (req, res) => {
             ? u.platforms.map(pl => String(pl).toLowerCase())
             : ['jember', 'bravobirr', 'abay', 'walta']
         })),
-      whitelistedIPs: current.whitelistedIPs || []
+      whitelistedIPs: current.whitelistedIPs || [],
+      turnstileEnabled: updatedTurnstileCfg.rawEnabled,
+      turnstileSiteKey: updatedTurnstileCfg.siteKey || '',
+      turnstileSecretKey: isSuper ? (updatedTurnstileCfg.secretKey || '') : ''
     }
   });
 });
