@@ -233,7 +233,7 @@ router.post('/login', async (req, res) => {
   if (turnstileCfg.enabled) {
     const turnstileToken = (req.body && (req.body.turnstileToken || req.body['cf-turnstile-response'])) || '';
     if (!turnstileToken) {
-      return res.status(400).json({ error: 'Please complete the "Verify you are human" check.' });
+      return res.status(400).json({ error: 'Please complete human verification.' });
     }
     const verifyRes = await verifyTurnstileToken(turnstileToken, turnstileCfg.secretKey, ip !== 'unknown' ? ip : null);
     if (!verifyRes || verifyRes.success !== true) {
