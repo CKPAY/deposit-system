@@ -497,6 +497,10 @@ function requireStaffAuth(req, res, next) {
     return res.status(401).json({ error: 'Invalid or expired session' });
   }
 
+  if (adminModule.touchSessionActivity) {
+    adminModule.touchSessionActivity(session, req);
+  }
+
   // Always refresh latest role, active status, and platforms from settings.json
   if (session.username && adminModule.getUserRoleInfo) {
     const roleInfo = adminModule.getUserRoleInfo(session.username);
