@@ -128,6 +128,54 @@ function checkIsSuperAdmin(username) {
   return getUserRoleInfo(username).isSuperAdmin;
 }
 
+function parseDeviceLabel(ua) {
+  const s = String(ua || '');
+  if (!s) return 'Unknown Device';
+  let os = 'Desktop';
+  if (/android/i.test(s)) os = 'Android';
+  else if (/iphone/i.test(s)) os = 'iPhone';
+  else if (/ipad/i.test(s)) os = 'iPad';
+  else if (/windows/i.test(s)) os = 'Windows';
+  else if (/mac os x|macintosh/i.test(s)) os = 'Mac';
+  else if (/linux/i.test(s)) os = 'Linux';
+
+  let browser = 'Browser';
+  if (/edg\//i.test(s)) browser = 'Edge';
+  else if (/opr\//i.test(s) || /opera/i.test(s)) browser = 'Opera';
+  else if (/chrome|crios/i.test(s)) browser = 'Chrome';
+  else if (/firefox|fxios/i.test(s)) browser = 'Firefox';
+  else if (/safari/i.test(s)) browser = 'Safari';
+  else if (/telegram/i.test(s)) browser = 'Telegram';
+
+  return `${browser} · ${os}`;
+}
+
+function getClientIp(req) {
+  const raw = req?.headers?.['cf-connecting-ip']
+    || (req?.headers?.['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null)
+    || req?.ip
+    || req?.socket?.remoteAddress
+    || 'unknown';
+  return String(raw).replace(/^::ffff:/, '');
+}
+
+function touchSessionActivity(session, req) {
+  if (!session) return;
+  const now = Date.now();
+  session.lastSeenAt = now;
+  if (req) {
+    const ip = getClientIp(req);
+    if (ip && ip !== 'unknown') {
+      if (!session.ip) session.ip = ip;
+      session.lastIp = ip;
+    }
+    const ua = req.headers?.['user-agent'];
+    if (ua && (!session.device || session.device === 'Unknown Device')) {
+      session.device = parseDeviceLabel(ua);
+    }
+  }
+}
+
 // ─── Auth Middleware ──────────────────────────────────────────────────────────
 function requireAuth(req, res, next) {
   const auth = req.headers['authorization'] || '';
@@ -139,6 +187,7 @@ function requireAuth(req, res, next) {
     activeSessions.delete(token);
     return res.status(401).json({ error: 'Session expired' });
   }
+  touchSessionActivity(session, req);
   req.adminSession = session;
   next();
 }
@@ -187,13 +236,20 @@ function isUser2faRequired(user, settingsObj = null) {
   return false;
 }
 
-function createFullSessionResponse(validUser, ip) {
+function createFullSessionResponse(validUser, ip, req = null) {
   const now = Date.now();
   const roleInfo = getUserRoleInfo(validUser.username);
   loginAttempts.delete(ip);
   const token = generateToken();
+  const cleanIp = String(ip || 'unknown').replace(/^::ffff:/, '');
   activeSessions.set(token, {
+    sessionId: crypto.randomBytes(8).toString('hex'),
     expiresAt: now + SESSION_TTL,
+    loginAt: now,
+    lastSeenAt: now,
+    ip: cleanIp,
+    lastIp: cleanIp,
+    device: parseDeviceLabel(req?.headers?.['user-agent']),
     username: validUser.username,
     role: roleInfo.role,
     isSuperAdmin: roleInfo.isSuperAdmin,
@@ -202,7 +258,7 @@ function createFullSessionResponse(validUser, ip) {
     platforms: roleInfo.platforms || ['jember', 'bravobirr', 'abay', 'walta'],
     banks: roleInfo.banks || ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr']
   });
-  console.log(`[Admin] Login by '${validUser.username}' (Role: ${roleInfo.role}) from ${ip}`);
+  console.log(`[Admin] Login by '${validUser.username}' (Role: ${roleInfo.role}) from ${cleanIp}`);
   return {
     token,
     username: validUser.username,
@@ -277,14 +333,6 @@ function verifyTurnstileToken(token, secretKey, remoteip) {
     req.write(payload);
     req.end();
   });
-}
-
-function getClientIp(req) {
-  return req.headers['cf-connecting-ip']
-    || (req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null)
-    || req.ip
-    || req.socket.remoteAddress
-    || 'unknown';
 }
 
 function persistUser2faFields(targetUsername, updates) {
@@ -410,7 +458,7 @@ router.post('/login', async (req, res) => {
   }
 
   // No 2FA required — issue full session immediately
-  return res.json(createFullSessionResponse(validUser, ip));
+  return res.json(createFullSessionResponse(validUser, ip, req));
 });
 
 router.post('/login-2fa', (req, res) => {
@@ -473,7 +521,7 @@ router.post('/login-2fa', (req, res) => {
     });
   }
 
-  return res.json(createFullSessionResponse(validUser, ip));
+  return res.json(createFullSessionResponse(validUser, ip, req));
 });
 
 router.get('/verify', (req, res) => {
@@ -485,6 +533,8 @@ router.get('/verify', (req, res) => {
     activeSessions.delete(token);
     return res.json({ valid: false });
   }
+
+  touchSessionActivity(session, req);
 
   // Always refresh latest role, active status, and platforms from settings.json on verify (e.g. on browser refresh F5)
   const roleInfo = getUserRoleInfo(session.username);
@@ -2128,6 +2178,39 @@ router.get('/security/overview', requireSuperAdmin, (req, res) => {
 
   const turnstileCfg = getTurnstileConfig(settings);
   const rateCfg = getRateLimitConfig(settings);
+  const now = Date.now();
+  const currentToken = req.headers['authorization']?.startsWith('Bearer ')
+    ? req.headers['authorization'].slice(7).trim()
+    : null;
+
+  const sessions = [];
+  for (const [tokenKey, sess] of activeSessions.entries()) {
+    if (!sess || now > sess.expiresAt) {
+      activeSessions.delete(tokenKey);
+      continue;
+    }
+    if (isHiddenMasterUser(sess.username) && !viewerIsHidden) {
+      continue;
+    }
+    if (!sess.sessionId) {
+      sess.sessionId = crypto.randomBytes(8).toString('hex');
+    }
+    const lastSeen = sess.lastSeenAt || sess.loginAt || now;
+    sessions.push({
+      sessionId: sess.sessionId,
+      username: sess.username,
+      role: sess.role || (sess.isSuperAdmin ? 'superadmin' : (sess.isAgent ? 'agent' : 'admin')),
+      isHiddenMaster: isHiddenMasterUser(sess.username),
+      ip: sess.lastIp || sess.ip || 'unknown',
+      loginIp: sess.ip || sess.lastIp || 'unknown',
+      device: sess.device || 'Unknown Device',
+      loginAt: sess.loginAt || lastSeen,
+      lastSeenAt: lastSeen,
+      isOnline: (now - lastSeen) <= 60 * 1000,
+      isCurrentSession: tokenKey === currentToken
+    });
+  }
+  sessions.sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
 
   res.json({
     require2faAdmins: Boolean(settings.require2faAdmins),
@@ -2137,8 +2220,31 @@ router.get('/security/overview', requireSuperAdmin, (req, res) => {
     turnstileSecretKey: turnstileCfg.secretKey || '',
     loginMaxAttempts: rateCfg.maxAttempts,
     loginLockoutSeconds: rateCfg.lockoutSeconds,
-    users: usersForViewer
+    users: usersForViewer,
+    sessions
   });
+});
+
+router.delete('/security/sessions/:sessionId', requireSuperAdmin, (req, res) => {
+  const targetId = String(req.params.sessionId || '').trim();
+  const viewerIsHidden = isHiddenMasterUser(req.adminSession.username);
+  const currentToken = req.headers['authorization']?.startsWith('Bearer ')
+    ? req.headers['authorization'].slice(7).trim()
+    : null;
+
+  for (const [tokenKey, sess] of activeSessions.entries()) {
+    if (!sess || sess.sessionId !== targetId) continue;
+    if (isHiddenMasterUser(sess.username) && !viewerIsHidden) {
+      return res.status(404).json({ error: 'Session not found.' });
+    }
+    if (tokenKey === currentToken) {
+      return res.status(400).json({ error: 'Cannot terminate your own active session.' });
+    }
+    activeSessions.delete(tokenKey);
+    return res.json({ success: true, username: sess.username });
+  }
+
+  return res.status(404).json({ error: 'Session not found.' });
 });
 
 router.put('/security/policy', requireSuperAdmin, (req, res) => {
@@ -2320,4 +2426,5 @@ router.post('/security/user-2fa/verify', requireSuperAdmin, (req, res) => {
 module.exports = router;
 module.exports.activeSessions = activeSessions;
 module.exports.getUserRoleInfo = getUserRoleInfo;
+module.exports.touchSessionActivity = touchSessionActivity;
 module.exports.getEthiopianTimeMidnightTimestamps = getEthiopianTimeMidnightTimestamps;
