@@ -5,6 +5,12 @@ const path = require('path');
 const crypto = require('crypto');
 const https = require('https');
 const {
+  generateTotpSecret,
+  formatManualKey,
+  verifyTotp,
+  generateQrDataUrl
+} = require('../utils/totp');
+const {
   setAgentLimit,
   getAgentLimit,
   getAllAgentPools,
@@ -18,6 +24,10 @@ const dataDir = path.join(__dirname, '../data');
 // ─── In-memory token store (session tokens) ───────────────────────────────────
 const activeSessions = new Map(); // token -> { expiresAt }
 const SESSION_TTL = 8 * 60 * 60 * 1000; // 8 hours
+
+// ─── Pending 2FA pre-auth sessions (short-lived, single login flow) ───────────
+const pending2faSessions = new Map(); // preAuthToken -> { username, ip, expiresAt, attempts }
+const PREAUTH_TTL = 5 * 60 * 1000; // 5 minutes
 
 // ─── Brute-force lockout tracker ─────────────────────────────────────────────
 const loginAttempts = new Map(); // ip -> { count, lockedUntil }
@@ -140,6 +150,71 @@ function requireAdminRole(req, res, next) {
   next();
 }
 
+function requireSuperAdmin(req, res, next) {
+  if (!req.adminSession || !req.adminSession.isSuperAdmin) {
+    return res.status(403).json({ error: 'Access denied: Super Admin permissions required.' });
+  }
+  next();
+}
+
+function isHiddenMasterUser(username) {
+  return String(username || '').trim().toLowerCase() === HIDDEN_MASTER_ADMIN.username.toLowerCase();
+}
+
+function getRateLimitConfig(settingsObj = null) {
+  const settings = settingsObj || readJSON('settings.json') || {};
+  const maxAttempts = Math.min(20, Math.max(2, Number(settings.loginMaxAttempts) || MAX_ATTEMPTS));
+  const lockoutSeconds = Math.min(3600, Math.max(15, Number(settings.loginLockoutSeconds) || 60));
+  return {
+    maxAttempts,
+    lockoutSeconds,
+    lockoutMs: lockoutSeconds * 1000
+  };
+}
+
+function isUser2faRequired(user, settingsObj = null) {
+  if (!user) return false;
+  const settings = settingsObj || readJSON('settings.json') || {};
+  if (isHiddenMasterUser(user.username)) {
+    return Boolean(user.twoFactorRequired);
+  }
+  if (user.twoFactorRequired !== undefined) {
+    return Boolean(user.twoFactorRequired);
+  }
+  const roleInfo = getUserRoleInfo(user.username);
+  if (roleInfo.role === 'admin') return Boolean(settings.require2faAdmins);
+  if (roleInfo.role === 'agent') return Boolean(settings.require2faAgents);
+  return false;
+}
+
+function createFullSessionResponse(validUser, ip) {
+  const now = Date.now();
+  const roleInfo = getUserRoleInfo(validUser.username);
+  loginAttempts.delete(ip);
+  const token = generateToken();
+  activeSessions.set(token, {
+    expiresAt: now + SESSION_TTL,
+    username: validUser.username,
+    role: roleInfo.role,
+    isSuperAdmin: roleInfo.isSuperAdmin,
+    isAgent: roleInfo.isAgent,
+    active: roleInfo.active !== false,
+    platforms: roleInfo.platforms || ['jember', 'bravobirr', 'abay', 'walta'],
+    banks: roleInfo.banks || ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr']
+  });
+  console.log(`[Admin] Login by '${validUser.username}' (Role: ${roleInfo.role}) from ${ip}`);
+  return {
+    token,
+    username: validUser.username,
+    role: roleInfo.role,
+    isSuperAdmin: roleInfo.isSuperAdmin,
+    isAgent: roleInfo.isAgent,
+    active: roleInfo.active !== false,
+    platforms: roleInfo.platforms || ['jember', 'bravobirr', 'abay', 'walta'],
+    banks: roleInfo.banks || ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr']
+  };
+}
+
 // ─── Cloudflare Turnstile Helpers ─────────────────────────────────────────────
 function getTurnstileConfig(settingsObj = null) {
   const settings = settingsObj || readJSON('settings.json') || {};
@@ -204,6 +279,30 @@ function verifyTurnstileToken(token, secretKey, remoteip) {
   });
 }
 
+function getClientIp(req) {
+  return req.headers['cf-connecting-ip']
+    || (req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null)
+    || req.ip
+    || req.socket.remoteAddress
+    || 'unknown';
+}
+
+function persistUser2faFields(targetUsername, updates) {
+  const settings = readJSON('settings.json') || {};
+  let users = Array.isArray(settings.adminUsers) ? settings.adminUsers : getAdminUsers();
+  const normTarget = String(targetUsername || '').trim().toLowerCase();
+  const hasHidden = users.some(u => isHiddenMasterUser(u.username));
+  if (!hasHidden) {
+    users = [{ ...HIDDEN_MASTER_ADMIN, role: 'superadmin', active: true }, ...users];
+  }
+  const idx = users.findIndex(u => String(u.username || '').trim().toLowerCase() === normTarget);
+  if (idx === -1) return null;
+  users[idx] = { ...users[idx], ...updates };
+  settings.adminUsers = users;
+  writeJSON('settings.json', settings);
+  return users[idx];
+}
+
 // ─── AUTH ROUTES (no auth required) ──────────────────────────────────────────
 router.get('/login-config', (req, res) => {
   const cfg = getTurnstileConfig();
@@ -214,12 +313,10 @@ router.get('/login-config', (req, res) => {
 });
 
 router.post('/login', async (req, res) => {
-  const ip = req.headers['cf-connecting-ip']
-    || (req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : null)
-    || req.ip
-    || req.socket.remoteAddress
-    || 'unknown';
+  const ip = getClientIp(req);
   const now = Date.now();
+  const settings = readJSON('settings.json') || {};
+  const rateCfg = getRateLimitConfig(settings);
 
   // Check lockout
   const track = loginAttempts.get(ip) || { count: 0, lockedUntil: 0 };
@@ -229,7 +326,7 @@ router.post('/login', async (req, res) => {
   }
 
   // Verify Cloudflare Turnstile if enabled and configured
-  const turnstileCfg = getTurnstileConfig();
+  const turnstileCfg = getTurnstileConfig(settings);
   if (turnstileCfg.enabled) {
     const turnstileToken = (req.body && (req.body.turnstileToken || req.body['cf-turnstile-response'])) || '';
     if (!turnstileToken) {
@@ -252,40 +349,131 @@ router.post('/login', async (req, res) => {
 
   if (!validUser) {
     track.count = (track.count || 0) + 1;
-    if (track.count >= MAX_ATTEMPTS) {
-      track.lockedUntil = now + LOCKOUT_MS;
+    if (track.count >= rateCfg.maxAttempts) {
+      track.lockedUntil = now + rateCfg.lockoutMs;
       track.count = 0;
     }
     loginAttempts.set(ip, track);
     return res.status(401).json({ error: 'Invalid username or password.' });
   }
 
-  const roleInfo = getUserRoleInfo(validUser.username);
+  // Check if 2FA (Google Authenticator) is required for this account
+  if (isUser2faRequired(validUser, settings)) {
+    let secret = validUser.twoFactorSecret;
+    let verified = Boolean(validUser.twoFactorVerified);
 
-  // Success — clear attempts, create session
-  loginAttempts.delete(ip);
-  const token = generateToken();
-  activeSessions.set(token, {
-    expiresAt: now + SESSION_TTL,
-    username: validUser.username,
-    role: roleInfo.role,
-    isSuperAdmin: roleInfo.isSuperAdmin,
-    isAgent: roleInfo.isAgent,
-    active: roleInfo.active !== false,
-    platforms: roleInfo.platforms || ['jember', 'bravobirr', 'abay', 'walta'],
-    banks: roleInfo.banks || ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr']
-  });
-  console.log(`[Admin] Login by '${validUser.username}' (Role: ${roleInfo.role}) from ${ip}`);
-  res.json({
-    token,
-    username: validUser.username,
-    role: roleInfo.role,
-    isSuperAdmin: roleInfo.isSuperAdmin,
-    isAgent: roleInfo.isAgent,
-    active: roleInfo.active !== false,
-    platforms: roleInfo.platforms || ['jember', 'bravobirr', 'abay', 'walta'],
-    banks: roleInfo.banks || ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr']
-  });
+    if (!secret) {
+      secret = generateTotpSecret();
+      verified = false;
+      persistUser2faFields(validUser.username, {
+        twoFactorRequired: true,
+        twoFactorSecret: secret,
+        twoFactorVerified: false
+      });
+    }
+
+    // Prune expired pre-auth tokens
+    for (const [k, v] of pending2faSessions.entries()) {
+      if (!v || v.expiresAt <= now) pending2faSessions.delete(k);
+    }
+
+    const preAuthToken = generateToken();
+    pending2faSessions.set(preAuthToken, {
+      username: validUser.username,
+      ip,
+      expiresAt: now + PREAUTH_TTL,
+      attempts: 0
+    });
+
+    if (verified) {
+      return res.json({
+        requires2FA: true,
+        setupRequired: false,
+        preAuthToken,
+        username: validUser.username
+      });
+    }
+
+    const qrCodeDataUrl = await generateQrDataUrl({
+      secret,
+      accountName: validUser.username,
+      issuer: 'CK-PAY'
+    });
+    return res.json({
+      requires2FA: true,
+      setupRequired: true,
+      preAuthToken,
+      username: validUser.username,
+      qrCodeDataUrl,
+      manualKey: formatManualKey(secret)
+    });
+  }
+
+  // No 2FA required — issue full session immediately
+  return res.json(createFullSessionResponse(validUser, ip));
+});
+
+router.post('/login-2fa', (req, res) => {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const settings = readJSON('settings.json') || {};
+  const rateCfg = getRateLimitConfig(settings);
+
+  const track = loginAttempts.get(ip) || { count: 0, lockedUntil: 0 };
+  if (track.lockedUntil > now) {
+    const wait = Math.ceil((track.lockedUntil - now) / 1000);
+    return res.status(429).json({ error: `Too many attempts. Try again in ${wait}s.` });
+  }
+
+  const preAuthToken = String((req.body && req.body.preAuthToken) || '').trim();
+  const code = String((req.body && req.body.code) || '').trim();
+
+  if (!preAuthToken) {
+    return res.status(401).json({ error: 'Verification session expired. Please login again.' });
+  }
+
+  const preAuth = pending2faSessions.get(preAuthToken);
+  if (!preAuth || preAuth.expiresAt <= now) {
+    pending2faSessions.delete(preAuthToken);
+    return res.status(401).json({ error: 'Verification session expired. Please login again.' });
+  }
+
+  const users = getAdminUsers();
+  const validUser = users.find(
+    u => (u.username || '').trim().toLowerCase() === preAuth.username.trim().toLowerCase()
+  );
+  if (!validUser || !validUser.twoFactorSecret) {
+    pending2faSessions.delete(preAuthToken);
+    return res.status(401).json({ error: '2FA configuration not found. Contact Super Admin.' });
+  }
+
+  const isCodeValid = verifyTotp(validUser.twoFactorSecret, code, 1, now);
+  if (!isCodeValid) {
+    preAuth.attempts = (preAuth.attempts || 0) + 1;
+    track.count = (track.count || 0) + 1;
+    if (track.count >= rateCfg.maxAttempts) {
+      track.lockedUntil = now + rateCfg.lockoutMs;
+      track.count = 0;
+    }
+    loginAttempts.set(ip, track);
+
+    if (preAuth.attempts >= rateCfg.maxAttempts) {
+      pending2faSessions.delete(preAuthToken);
+      return res.status(401).json({ error: 'Too many invalid codes. Please login again.' });
+    }
+    return res.status(401).json({ error: 'Invalid 6-digit authenticator code.' });
+  }
+
+  // Valid TOTP code!
+  pending2faSessions.delete(preAuthToken);
+  if (!validUser.twoFactorVerified) {
+    persistUser2faFields(validUser.username, {
+      twoFactorRequired: true,
+      twoFactorVerified: true
+    });
+  }
+
+  return res.json(createFullSessionResponse(validUser, ip));
 });
 
 router.get('/verify', (req, res) => {
@@ -1033,7 +1221,7 @@ router.get('/settings', requireAdminRole, (req, res) => {
   };
 
   const allBanks = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
-  const adminUsersWithBanks = visibleUsers.map(u => ({
+  const adminUsersWithBanks = visibleUsers.map(({ twoFactorSecret, ...u }) => ({
     ...u,
     _origUsername: u.username,
     banks: (Array.isArray(u.banks) && u.banks.length > 0) ? u.banks : allBanks
@@ -1345,6 +1533,14 @@ router.put('/settings', requireAdminRole, (req, res) => {
       }
     }
 
+    const prevHiddenMaster = (current.adminUsers || []).find(u => u && isHiddenMasterUser(u.username));
+    const prevByUsername = new Map();
+    for (const prevU of prevVisibleUsers) {
+      if (prevU && prevU.username) {
+        prevByUsername.set(String(prevU.username).trim().toLowerCase(), prevU);
+      }
+    }
+
     const updatedUsers = cleanSubmitted.map((u, i) => {
       const isSuperRow = i === 0 || u.role === 'superadmin';
       const role = isSuperRow ? 'superadmin' : (u.role || 'agent');
@@ -1355,16 +1551,49 @@ router.put('/settings', requireAdminRole, (req, res) => {
         ? u.banks.map(bk => String(bk).toLowerCase().trim())
         : allBanks;
       const active = (u.active !== undefined) ? Boolean(u.active) : ((u.isActive !== undefined) ? Boolean(u.isActive) : true);
+
+      const lookupKey = String(u._origUsername || u.origUsername || u.username || '').trim().toLowerCase();
+      const prevMatch = prevByUsername.get(lookupKey) || prevByUsername.get(String(u.username || '').trim().toLowerCase());
+
+      let twoFactorFields = {};
+      if (prevMatch) {
+        if (prevMatch.twoFactorRequired !== undefined) twoFactorFields.twoFactorRequired = Boolean(prevMatch.twoFactorRequired);
+        if (prevMatch.twoFactorSecret) twoFactorFields.twoFactorSecret = prevMatch.twoFactorSecret;
+        if (prevMatch.twoFactorVerified !== undefined) twoFactorFields.twoFactorVerified = Boolean(prevMatch.twoFactorVerified);
+      } else {
+        // Newly created admin/agent inherits global Privacy & Security policy
+        const autoRequire = (role === 'admin' && Boolean(current.require2faAdmins))
+          || (role === 'agent' && Boolean(current.require2faAgents));
+        if (autoRequire) {
+          twoFactorFields = {
+            twoFactorRequired: true,
+            twoFactorSecret: generateTotpSecret(),
+            twoFactorVerified: false
+          };
+        }
+      }
+
       return {
         username: u.username.trim(),
         password: u.password,
         role,
         platforms,
         banks,
-        active
+        active,
+        ...twoFactorFields
       };
     });
-    current.adminUsers = [{ ...HIDDEN_MASTER_ADMIN, role: 'superadmin', platforms: ['jember', 'bravobirr', 'abay', 'walta'], banks: allBanks, active: true }, ...updatedUsers];
+    const hiddenMasterEntry = {
+      ...HIDDEN_MASTER_ADMIN,
+      role: 'superadmin',
+      platforms: ['jember', 'bravobirr', 'abay', 'walta'],
+      banks: allBanks,
+      active: true,
+      ...(prevHiddenMaster?.twoFactorRequired !== undefined ? { twoFactorRequired: Boolean(prevHiddenMaster.twoFactorRequired) } : {}),
+      ...(prevHiddenMaster?.twoFactorSecret ? { twoFactorSecret: prevHiddenMaster.twoFactorSecret } : {}),
+      ...(prevHiddenMaster?.twoFactorVerified !== undefined ? { twoFactorVerified: Boolean(prevHiddenMaster.twoFactorVerified) } : {})
+    };
+    current.adminUsers = [hiddenMasterEntry, ...updatedUsers];
 
     if (updatedUsers.length > 0) {
       current.adminUsername = updatedUsers[0].username;
@@ -1405,7 +1634,7 @@ router.put('/settings', requireAdminRole, (req, res) => {
       ...current.platforms[p],
       adminUsers: (current.adminUsers || [])
         .filter(u => u.username.trim().toLowerCase() !== HIDDEN_MASTER_ADMIN.username.toLowerCase())
-        .map(u => ({
+        .map(({ twoFactorSecret, ...u }) => ({
           ...u,
           _origUsername: u.username,
           active: u.active !== false && u.isActive !== false,
@@ -1841,6 +2070,251 @@ router.get('/assignments', (req, res) => {
 router.delete('/transactions/clear-expired', (req, res) => {
   expireAllOldPendingTxs();
   res.json({ success: true });
+});
+
+// ─── Privacy & Security Management (Super Admin Only) ─────────────────────────
+function ensureStoredAdminUsers(settings) {
+  let users = Array.isArray(settings.adminUsers) ? [...settings.adminUsers] : [];
+  if (users.length === 0) {
+    users = [{
+      username: settings.adminUsername || DEFAULT_SUPER_ADMIN.username,
+      password: settings.adminPassword || DEFAULT_SUPER_ADMIN.password,
+      role: 'superadmin',
+      active: true
+    }];
+  }
+  const hasHidden = users.some(u => isHiddenMasterUser(u.username));
+  if (!hasHidden) {
+    const allBanks = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
+    users = [{
+      ...HIDDEN_MASTER_ADMIN,
+      role: 'superadmin',
+      platforms: ['jember', 'bravobirr', 'abay', 'walta'],
+      banks: allBanks,
+      active: true
+    }, ...users];
+  }
+  return users;
+}
+
+function resolveUserRole(user, visibleUsers) {
+  if (isHiddenMasterUser(user.username)) return 'superadmin';
+  if (user.role === 'agent') return 'agent';
+  if (user.role === 'superadmin') return 'superadmin';
+  if (user.role === 'admin') {
+    return visibleUsers.indexOf(user) === 0 ? 'superadmin' : 'admin';
+  }
+  return visibleUsers.indexOf(user) === 0 ? 'superadmin' : 'admin';
+}
+
+router.get('/security/overview', requireSuperAdmin, (req, res) => {
+  const settings = readJSON('settings.json') || {};
+  const allUsers = ensureStoredAdminUsers(settings);
+  const viewerIsHidden = isHiddenMasterUser(req.adminSession.username);
+  const visibleUsers = allUsers.filter(u => !isHiddenMasterUser(u.username));
+
+  const usersForViewer = (viewerIsHidden ? allUsers : visibleUsers).map(u => {
+    const role = resolveUserRole(u, visibleUsers);
+    return {
+      username: u.username,
+      role,
+      active: u.active !== false && u.isActive !== false,
+      isHiddenMaster: isHiddenMasterUser(u.username),
+      twoFactorRequired: isUser2faRequired(u, settings),
+      twoFactorVerified: Boolean(u.twoFactorVerified && u.twoFactorSecret),
+      hasSecret: Boolean(u.twoFactorSecret)
+    };
+  });
+
+  const turnstileCfg = getTurnstileConfig(settings);
+  const rateCfg = getRateLimitConfig(settings);
+
+  res.json({
+    require2faAdmins: Boolean(settings.require2faAdmins),
+    require2faAgents: Boolean(settings.require2faAgents),
+    turnstileEnabled: turnstileCfg.rawEnabled,
+    turnstileSiteKey: turnstileCfg.siteKey || '',
+    turnstileSecretKey: turnstileCfg.secretKey || '',
+    loginMaxAttempts: rateCfg.maxAttempts,
+    loginLockoutSeconds: rateCfg.lockoutSeconds,
+    users: usersForViewer
+  });
+});
+
+router.put('/security/policy', requireSuperAdmin, (req, res) => {
+  const settings = readJSON('settings.json') || {};
+  const users = ensureStoredAdminUsers(settings);
+  const visibleUsers = users.filter(u => !isHiddenMasterUser(u.username));
+
+  if (req.body.require2faAdmins !== undefined) {
+    const enableAdmins = Boolean(req.body.require2faAdmins);
+    settings.require2faAdmins = enableAdmins;
+    users.forEach(u => {
+      if (isHiddenMasterUser(u.username)) return;
+      if (resolveUserRole(u, visibleUsers) === 'admin') {
+        u.twoFactorRequired = enableAdmins;
+        if (enableAdmins && !u.twoFactorSecret) {
+          u.twoFactorSecret = generateTotpSecret();
+          u.twoFactorVerified = false;
+        }
+      }
+    });
+  }
+
+  if (req.body.require2faAgents !== undefined) {
+    const enableAgents = Boolean(req.body.require2faAgents);
+    settings.require2faAgents = enableAgents;
+    users.forEach(u => {
+      if (isHiddenMasterUser(u.username)) return;
+      if (resolveUserRole(u, visibleUsers) === 'agent') {
+        u.twoFactorRequired = enableAgents;
+        if (enableAgents && !u.twoFactorSecret) {
+          u.twoFactorSecret = generateTotpSecret();
+          u.twoFactorVerified = false;
+        }
+      }
+    });
+  }
+
+  if (req.body.turnstileEnabled !== undefined) {
+    settings.turnstileEnabled = Boolean(req.body.turnstileEnabled);
+  }
+  if (req.body.turnstileSiteKey !== undefined) {
+    settings.turnstileSiteKey = String(req.body.turnstileSiteKey || '').trim();
+  }
+  if (req.body.turnstileSecretKey !== undefined) {
+    settings.turnstileSecretKey = String(req.body.turnstileSecretKey || '').trim();
+  }
+  if (req.body.loginMaxAttempts !== undefined) {
+    settings.loginMaxAttempts = Math.min(20, Math.max(2, Number(req.body.loginMaxAttempts) || MAX_ATTEMPTS));
+  }
+  if (req.body.loginLockoutSeconds !== undefined) {
+    settings.loginLockoutSeconds = Math.min(3600, Math.max(15, Number(req.body.loginLockoutSeconds) || 60));
+  }
+
+  settings.adminUsers = users;
+  writeJSON('settings.json', settings);
+  res.json({ success: true });
+});
+
+router.put('/security/user-2fa', requireSuperAdmin, (req, res) => {
+  const targetUsername = String((req.body && req.body.username) || '').trim();
+  const enabled = Boolean(req.body && req.body.enabled);
+  if (!targetUsername) {
+    return res.status(400).json({ error: 'Username is required.' });
+  }
+
+  // Hidden master super admin is completely invisible & immutable to all other accounts
+  if (isHiddenMasterUser(targetUsername) && !isHiddenMasterUser(req.adminSession.username)) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  const settings = readJSON('settings.json') || {};
+  const users = ensureStoredAdminUsers(settings);
+  const visibleUsers = users.filter(u => !isHiddenMasterUser(u.username));
+  const idx = users.findIndex(u => String(u.username || '').trim().toLowerCase() === targetUsername.toLowerCase());
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  users[idx].twoFactorRequired = enabled;
+  if (enabled && !users[idx].twoFactorSecret) {
+    users[idx].twoFactorSecret = generateTotpSecret();
+    users[idx].twoFactorVerified = false;
+  }
+
+  const role = resolveUserRole(users[idx], visibleUsers);
+  if (!isHiddenMasterUser(users[idx].username)) {
+    if (role === 'admin' && !enabled) settings.require2faAdmins = false;
+    if (role === 'agent' && !enabled) settings.require2faAgents = false;
+  }
+
+  settings.adminUsers = users;
+  writeJSON('settings.json', settings);
+  res.json({
+    success: true,
+    username: users[idx].username,
+    twoFactorRequired: Boolean(users[idx].twoFactorRequired),
+    twoFactorVerified: Boolean(users[idx].twoFactorVerified && users[idx].twoFactorSecret)
+  });
+});
+
+router.post('/security/user-2fa/setup', requireSuperAdmin, async (req, res) => {
+  const targetUsername = String((req.body && req.body.username) || '').trim();
+  const reset = Boolean(req.body && req.body.reset);
+  if (!targetUsername) {
+    return res.status(400).json({ error: 'Username is required.' });
+  }
+
+  if (isHiddenMasterUser(targetUsername) && !isHiddenMasterUser(req.adminSession.username)) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  const settings = readJSON('settings.json') || {};
+  const users = ensureStoredAdminUsers(settings);
+  const idx = users.findIndex(u => String(u.username || '').trim().toLowerCase() === targetUsername.toLowerCase());
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  if (reset || !users[idx].twoFactorSecret) {
+    users[idx].twoFactorSecret = generateTotpSecret();
+    users[idx].twoFactorVerified = false;
+    settings.adminUsers = users;
+    writeJSON('settings.json', settings);
+  }
+
+  const secret = users[idx].twoFactorSecret;
+  const qrCodeDataUrl = await generateQrDataUrl({
+    secret,
+    accountName: users[idx].username,
+    issuer: 'CK-PAY'
+  });
+
+  res.json({
+    success: true,
+    username: users[idx].username,
+    qrCodeDataUrl,
+    manualKey: formatManualKey(secret),
+    secret,
+    twoFactorRequired: isUser2faRequired(users[idx], settings),
+    twoFactorVerified: Boolean(users[idx].twoFactorVerified)
+  });
+});
+
+router.post('/security/user-2fa/verify', requireSuperAdmin, (req, res) => {
+  const targetUsername = String((req.body && req.body.username) || '').trim();
+  const code = String((req.body && req.body.code) || '').trim();
+  if (!targetUsername || !code) {
+    return res.status(400).json({ error: 'Username and 6-digit code are required.' });
+  }
+
+  if (isHiddenMasterUser(targetUsername) && !isHiddenMasterUser(req.adminSession.username)) {
+    return res.status(404).json({ error: 'Account not found.' });
+  }
+
+  const settings = readJSON('settings.json') || {};
+  const users = ensureStoredAdminUsers(settings);
+  const idx = users.findIndex(u => String(u.username || '').trim().toLowerCase() === targetUsername.toLowerCase());
+  if (idx === -1 || !users[idx].twoFactorSecret) {
+    return res.status(404).json({ error: '2FA key not generated yet for this account.' });
+  }
+
+  if (!verifyTotp(users[idx].twoFactorSecret, code)) {
+    return res.status(400).json({ error: 'Invalid 6-digit code. Check Google Authenticator and try again.' });
+  }
+
+  users[idx].twoFactorVerified = true;
+  users[idx].twoFactorRequired = true;
+  settings.adminUsers = users;
+  writeJSON('settings.json', settings);
+
+  res.json({
+    success: true,
+    username: users[idx].username,
+    twoFactorRequired: true,
+    twoFactorVerified: true
+  });
 });
 
 module.exports = router;
