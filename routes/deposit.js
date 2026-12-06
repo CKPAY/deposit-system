@@ -358,8 +358,8 @@ function isBankEnabled(platform = 'jember', bank = 'cbe') {
     if (status['mpesa'] !== undefined) return status['mpesa'] !== false;
     if (status['cbe'] !== undefined) return status['cbe'] !== false;
   }
-  const SUPPORTED_7_BANKS = ['cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
-  const hasAnyExplicitTrue = SUPPORTED_7_BANKS.some(bk => {
+  const SUPPORTED_ALL_BANKS = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
+  const hasAnyExplicitTrue = SUPPORTED_ALL_BANKS.some(bk => {
     if (bk === 'ebirr') return status.ebirr === true || status.siinqee === true;
     return status[bk] === true;
   });
@@ -647,21 +647,14 @@ router.get('/active-banks', (req, res) => {
   const platData = raw[p] || {};
   const status = platData.bankStatus || {};
 
-  const SUPPORTED_7_BANKS = ['cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
+  const SUPPORTED_BANKS = ['telebirr', 'cbe', 'boa', 'cbebirr', 'awash', 'dashen', 'cbeagent', 'ebirr'];
 
-  const hasAnyExplicitTrue = SUPPORTED_7_BANKS.some(b => {
+  const hasAnyExplicitTrue = SUPPORTED_BANKS.some(b => {
     if (b === 'ebirr') return status.ebirr === true || status.siinqee === true;
     return status[b] === true || (b === 'cbeagent' && (status['mpesa'] === true || status['cbe'] === true));
   });
-  const hasAnyConfiguredAccounts = SUPPORTED_7_BANKS.some(b => {
-    let accs = Array.isArray(platData[b]) ? platData[b] : [];
-    if (b === 'cbeagent' && !accs.some(a => a && a.active !== false && String(a.account || '').trim() !== '')) {
-      accs = Array.isArray(platData['cbe']) ? platData['cbe'] : [];
-    }
-    return accs.some(a => a && a.active !== false && String(a.account || '').trim() !== '');
-  });
 
-  const activeBanks = SUPPORTED_7_BANKS.filter(b => {
+  const activeBanks = SUPPORTED_BANKS.filter(b => {
     // If explicitly disabled in admin bankStatus, exclude
     const bStatus = (b === 'ebirr') ? (status.ebirr !== undefined ? status.ebirr : status.siinqee) : status[b];
     if (bStatus === false) return false;
@@ -676,6 +669,19 @@ router.get('/active-banks', (req, res) => {
       } else if (status[b] !== true && !(b === 'cbeagent' && (status['mpesa'] === true || status['cbe'] === true))) {
         return false;
       }
+    }
+
+    // Telebirr inside Bank Checkout shares the main Telebirr Phone Numbers & limits pool
+    if (b === 'telebirr') {
+      const nums = getPlatformNumbers(p);
+      return nums.some(n => {
+        if (!n || n.active === false || String(n.phone || '').trim() === '') return false;
+        const hasLimit = (n.remainingLimit !== undefined && n.remainingLimit !== null) ||
+                         (n.initialLimit !== undefined && n.initialLimit !== null);
+        if (!hasLimit) return true;
+        const rem = Number(n.remainingLimit !== undefined && n.remainingLimit !== null ? n.remainingLimit : (n.initialLimit || 0));
+        return rem > 0;
+      });
     }
 
     // Strict check: only include banks that have at least one active configured account
@@ -719,7 +725,7 @@ router.get('/active-banks', (req, res) => {
   }
 
   const verificationModes = {};
-  SUPPORTED_7_BANKS.concat(['telebirr']).forEach(b => {
+  SUPPORTED_BANKS.forEach(b => {
     verificationModes[b] = getVerificationMode(p, b);
   });
 
@@ -780,7 +786,11 @@ router.post('/init', (req, res) => {
   }
 
   const referer = String(req.headers.referer || req.headers.referrer || '').toLowerCase();
-  const isRefererTelebirr = (referer.includes('/pay/am') || referer.includes('/deposit')) && !referer.includes('/pay/banks') && !referer.includes('/deposit/banks') && !referer.includes('mode=banks');
+  const isBanksMode = String(req.body.checkoutMode || req.query.checkoutMode || '').toLowerCase() === 'banks'
+    || referer.includes('/pay/banks')
+    || referer.includes('/deposit/banks')
+    || referer.includes('mode=banks');
+  const isRefererTelebirr = (referer.includes('/pay/am') || referer.includes('/deposit')) && !isBanksMode;
   const tokenOrQueryBank = tokenPayload.bank || req.query.bank;
 
   let explicitBank = req.body.bank || tokenOrQueryBank || 'telebirr';
@@ -805,6 +815,9 @@ router.post('/init', (req, res) => {
   let assignedAgent = null;
 
   if (bank === 'telebirr') {
+    if (isBanksMode && !isBankEnabled(platform, 'telebirr')) {
+      return res.status(400).json({ error: `Telebirr is currently disabled in Bank Checkout for ${settings.siteName}. Please choose another bank.` });
+    }
     const numbers = getPlatformNumbers(platform);
     const activeNumberList = numbers.filter(n => n.phone && n.phone.trim() && n.active !== false);
     if (activeNumberList.length === 0) {
@@ -908,12 +921,14 @@ router.post('/init', (req, res) => {
     assignedAgent = chosenSlot.connectedAgent || null;
   }
 
-  // Re-use active pending session ONLY for browser reloads (no token, same amount & orderId)
+  // Re-use active pending session ONLY for browser reloads (no token, same amount & bank)
   if (!forceNew && rawToken) {
     expireOldPendingTxs(userId, platform);
   } else if (!forceNew && !rawToken) {
     const activeSession = getActivePendingTx(userId, platform, amt);
-    if (activeSession) {
+    const activeSessionBank = String(activeSession?.bank || 'telebirr').toLowerCase();
+    const normalizedSessionBank = (activeSessionBank === 'siinqee' || activeSessionBank === 'sinqee') ? 'ebirr' : activeSessionBank;
+    if (activeSession && normalizedSessionBank === bank) {
       return res.json({
         sessionId: activeSession.id,
         platform: platform,
