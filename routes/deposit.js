@@ -1696,7 +1696,7 @@ router.post('/verify', (req, res) => {
             || (hasDigitsOrMask(result.receipt?.creditedAccount) ? result.receipt.creditedAccount : null)
             || (hasDigitsOrMask(result.receipt?.receiver) ? result.receipt.receiver : null);
 
-          const actualSlot = findVerifiedSlot(currentTx.platform, currentTx.bank, verifiedIdentifier);
+          const actualSlot = findVerifiedSlot(currentTx.platform, currentTx.bank, verifiedIdentifier, currentTx.accountNumber || currentTx.phoneNumber);
           if (!actualSlot) {
             console.warn(`[Verify Route Security] REJECTED: Credited account '${verifiedIdentifier}' does not match any active slot for platform '${currentTx.platform}', bank '${currentTx.bank}'.`);
             updateTxStatus(sessionId, 'pending', {
@@ -1915,7 +1915,7 @@ router.post('/verify-screenshot', async (req, res) => {
             || (hasDigitsOrMask(result.receipt?.creditedAccount) ? result.receipt.creditedAccount : null)
             || (hasDigitsOrMask(result.receipt?.receiver) ? result.receipt.receiver : null);
 
-          const actualSlot = findVerifiedSlot(currentTx.platform, currentTx.bank, verifiedIdentifier);
+          const actualSlot = findVerifiedSlot(currentTx.platform, currentTx.bank, verifiedIdentifier, currentTx.accountNumber || currentTx.phoneNumber);
           if (!actualSlot) {
             console.warn(`[Verify Route Security] REJECTED: Credited account '${verifiedIdentifier}' does not match any active slot for platform '${currentTx.platform}', bank '${currentTx.bank}'.`);
             updateTxStatus(sessionId, 'pending', {
