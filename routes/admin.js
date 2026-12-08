@@ -718,12 +718,13 @@ router.put('/bank-accounts', requireAdminRole, (req, res) => {
   if (!fullData[p]) fullData[p] = {};
   const existingAccs = fullData[p][b] || (b === 'ebirr' ? fullData[p]['siinqee'] : []) || [];
 
-  // Merge to preserve connectedAgent, initialLimit, remainingLimit if not explicitly passed
+  // Preserve server-side connectedAgent, initialLimit, remainingLimit on bulk save so stale browser state
+  // never overwrites live deposit deductions. (Limits/agents are updated strictly via /bank-account-connect.)
   const merged = accounts.map(a => {
     const existing = existingAccs.find(e => e.id === a.id);
-    const agent = (a.connectedAgent !== undefined) ? a.connectedAgent : (existing?.connectedAgent || null);
-    let initLim = (a.initialLimit !== undefined) ? (a.initialLimit === null ? null : Number(a.initialLimit)) : (existing?.initialLimit ?? null);
-    let remLim = (a.remainingLimit !== undefined) ? (a.remainingLimit === null ? null : Number(a.remainingLimit)) : (existing?.remainingLimit ?? null);
+    const agent = existing ? (existing.connectedAgent || null) : (a.connectedAgent || null);
+    let initLim = existing ? (existing.initialLimit ?? null) : (a.initialLimit !== undefined && a.initialLimit !== null ? Number(a.initialLimit) : null);
+    let remLim = existing ? (existing.remainingLimit ?? null) : (a.remainingLimit !== undefined && a.remainingLimit !== null ? Number(a.remainingLimit) : null);
 
     // If connected to agent, pull from shared pool if exists
     if (agent && fullData.agentLimits) {
@@ -737,7 +738,10 @@ router.put('/bank-accounts', requireAdminRole, (req, res) => {
 
     return {
       ...existing,
-      ...a,
+      id: a.id,
+      account: a.account !== undefined ? a.account : (existing?.account || ''),
+      label: a.label !== undefined ? a.label : (existing?.label || ''),
+      active: a.active !== undefined ? a.active : (existing?.active ?? true),
       connectedAgent: agent,
       initialLimit: initLim,
       remainingLimit: remLim,
@@ -1140,6 +1144,25 @@ router.put('/numbers', requireAdminRole, (req, res) => {
   }
 
   const oldNumbers = getPlatformNumbersData(p);
+  const bankDataForSync = readJSON('bank_accounts.json') || {};
+  const resolveLiveNumberLimits = (foundItem, oldItem) => {
+    // Always preserve server-authoritative connectedAgent and limits when slot already exists
+    // so stale browser state never resets remainingLimit back to 20,000 on unrelated Save/Toggle actions.
+    const connectedAgent = oldItem ? (oldItem.connectedAgent || null) : (foundItem?.connectedAgent || null);
+    let initialLimit = oldItem ? (oldItem.initialLimit ?? null) : (foundItem?.initialLimit ?? null);
+    let remainingLimit = oldItem ? (oldItem.remainingLimit ?? null) : (foundItem?.remainingLimit ?? null);
+    if (connectedAgent && bankDataForSync.agentLimits) {
+      const agKey = normalizeAgent(connectedAgent);
+      const agLim = bankDataForSync.agentLimits[agKey];
+      if (agLim) {
+        initialLimit = Number(agLim.initialLimit) || initialLimit;
+        remainingLimit = (agLim.remainingLimit !== undefined && agLim.remainingLimit !== null)
+          ? Number(agLim.remainingLimit)
+          : initialLimit;
+      }
+    }
+    return { connectedAgent, initialLimit, remainingLimit };
+  };
 
   // Preserve all slots (minimum 20, or as many as provided/existing)
   const maxReqId = numbers.reduce((max, n) => Math.max(max, Number(n?.id) || 0), 0);
@@ -1151,13 +1174,12 @@ router.put('/numbers', requireAdminRole, (req, res) => {
     const found = numbers.find(n => n.id === i);
     const old = oldNumbers.find(n => n.id === i);
     if (found) {
+      const preserved = resolveLiveNumberLimits(found, old);
       padded.push({
         ...old,
         ...found,
         active: (found.active !== undefined) ? found.active : (old?.active ?? true),
-        connectedAgent: (found.connectedAgent !== undefined) ? found.connectedAgent : (old?.connectedAgent || null),
-        initialLimit: (found.initialLimit !== undefined) ? found.initialLimit : (old?.initialLimit ?? null),
-        remainingLimit: (found.remainingLimit !== undefined) ? found.remainingLimit : (old?.remainingLimit ?? null),
+        ...preserved,
       });
     } else if (old) {
       padded.push(old);
@@ -1170,13 +1192,12 @@ router.put('/numbers', requireAdminRole, (req, res) => {
   numbers.forEach(item => {
     if (item && item.id && !padded.some(n => n.id === item.id)) {
       const old = oldNumbers.find(n => n.id === item.id);
+      const preserved = resolveLiveNumberLimits(item, old);
       padded.push({
         ...old,
         ...item,
         active: (item.active !== undefined) ? item.active : (old?.active ?? true),
-        connectedAgent: (item.connectedAgent !== undefined) ? item.connectedAgent : (old?.connectedAgent || null),
-        initialLimit: (item.initialLimit !== undefined) ? item.initialLimit : (old?.initialLimit ?? null),
-        remainingLimit: (item.remainingLimit !== undefined) ? item.remainingLimit : (old?.remainingLimit ?? null),
+        ...preserved,
       });
     }
   });
@@ -1222,7 +1243,7 @@ router.put('/numbers', requireAdminRole, (req, res) => {
     console.error('Error updating pending phone numbers:', err.message);
   }
 
-  res.json({ success: true, platform: p, updatedCount: Object.keys(phoneMap).length });
+  res.json({ success: true, platform: p, updatedCount: Object.keys(phoneMap).length, numbers });
 });
 
 router.get('/settings', requireAdminRole, (req, res) => {
