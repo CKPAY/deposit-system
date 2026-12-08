@@ -176,6 +176,17 @@ function normalizePhone(p) {
   return str;
 }
 
+function getNumbersArrayForPlatform(numData, platform) {
+  if (!numData || typeof numData !== 'object') return [];
+  if (numData[platform] && Array.isArray(numData[platform].numbers)) {
+    return numData[platform].numbers;
+  }
+  if (platform === 'jember' && Array.isArray(numData.numbers)) {
+    return numData.numbers;
+  }
+  return [];
+}
+
 /**
  * Account matcher that handles exact matching, masked accounts (e.g. 1000****789, 1****9707, ****9707),
  * clean digit suffix matching (>= 4 digits), and normalized phone matching (09... vs 2519...).
@@ -195,38 +206,30 @@ function matchSlotAccount(slotAcc, targetAcc) {
   const tClean = tRaw.replace(/\D/g, '');
   if (!sClean || !tClean) return false;
 
-  // Handle masked patterns (e.g. "1000****789", "2519****2277", "09****2277", "1****9707", "****9707")
-  if (tRaw.includes('*')) {
-    const parts = tRaw.split(/\*+/);
+  const matchesMaskedHalf = (maskedStr, candidateNormPhone, candidateClean) => {
+    const parts = maskedStr.split(/\*+/);
     let prefix = parts[0] ? parts[0].replace(/\D/g, '') : '';
-    let suffix = parts[parts.length - 1] ? parts[parts.length - 1].replace(/\D/g, '') : '';
-
-    // Masked patterns MUST have at least 3 suffix digits (e.g. 9504, 5309). Suffixes under 3 digits cannot be trusted.
-    if (suffix.length < 3) return false;
+    const suffix = parts[parts.length - 1] ? parts[parts.length - 1].replace(/\D/g, '') : '';
 
     if (prefix.startsWith('2519') || prefix === '9' || prefix === '09') prefix = '09';
     else if (prefix.startsWith('2517') || prefix === '7' || prefix === '07') prefix = '07';
 
-    const checkStr = sNormPhone || sClean;
+    // Mobile masks allow >= 2 trailing digits (matching matchesMaskedPhone); bank masks require >= 3 digits
+    const minSuffixLen = (prefix === '09' || prefix === '07') ? 2 : 3;
+    if (suffix.length < minSuffixLen) return false;
+
+    const checkStr = candidateNormPhone || candidateClean;
     if (prefix && !checkStr.startsWith(prefix)) return false;
-    if (!checkStr.endsWith(suffix)) return false;
-    return true;
+    return checkStr.endsWith(suffix);
+  };
+
+  // Handle masked patterns (e.g. "1000****789", "2519****2277", "09****2277", "1****9707", "****9707")
+  if (tRaw.includes('*')) {
+    return matchesMaskedHalf(tRaw, sNormPhone, sClean);
   }
 
   if (sRaw.includes('*')) {
-    const parts = sRaw.split(/\*+/);
-    let prefix = parts[0] ? parts[0].replace(/\D/g, '') : '';
-    let suffix = parts[parts.length - 1] ? parts[parts.length - 1].replace(/\D/g, '') : '';
-
-    if (suffix.length < 3) return false;
-
-    if (prefix.startsWith('2519') || prefix === '9' || prefix === '09') prefix = '09';
-    else if (prefix.startsWith('2517') || prefix === '7' || prefix === '07') prefix = '07';
-
-    const checkStr = tNormPhone || tClean;
-    if (prefix && !checkStr.startsWith(prefix)) return false;
-    if (!checkStr.endsWith(suffix)) return false;
-    return true;
+    return matchesMaskedHalf(sRaw, tNormPhone, tClean);
   }
 
   if (sClean === tClean) return true;
@@ -248,7 +251,7 @@ function matchSlotAccount(slotAcc, targetAcc) {
  * Priority: exact match > phone match > masked/suffix match.
  * Scans preferred bank, bank family (CBE/CBEAgent, eBirr/Siinqee), all other banks, and telebirr.
  */
-function findVerifiedSlot(platform, preferredBank, creditedIdentifier) {
+function findVerifiedSlot(platform, preferredBank, creditedIdentifier, preferredAccount = null) {
   if (!creditedIdentifier) return null;
   const p = normalizePlatform(platform);
   let b = String(preferredBank || '').toLowerCase().trim();
@@ -258,15 +261,32 @@ function findVerifiedSlot(platform, preferredBank, creditedIdentifier) {
   const fullData = readJSON('bank_accounts.json') || {};
   const platBankData = fullData[p] || {};
   const numData = readJSON('numbers.json') || {};
-  const platNumData = (numData[p] && Array.isArray(numData[p].numbers)) ? numData[p].numbers : [];
+  const platNumData = getNumbersArrayForPlatform(numData, p);
 
   const targetStr = String(creditedIdentifier).trim();
+  const prefStr = preferredAccount ? String(preferredAccount).trim() : '';
+  const prefClean = prefStr.replace(/\D/g, '');
+  const prefPhone = normalizePhone(prefStr);
+
+  const isPreferredSlot = (slot) => {
+    if (!prefStr || !slot) return false;
+    const acc = slot.account || slot.phone;
+    if (!acc) return false;
+    if (prefPhone && normalizePhone(acc) === prefPhone) return true;
+    const sClean = String(acc).replace(/\D/g, '');
+    return Boolean(prefClean && sClean && sClean === prefClean);
+  };
 
   const testSlots = (slots, bankName) => {
     if (!Array.isArray(slots) || slots.length === 0) return null;
 
+    // Prioritize the exact assigned/expected account first if multiple slots share masked suffix
+    const orderedSlots = prefStr
+      ? [...slots.filter(isPreferredSlot), ...slots.filter(s => !isPreferredSlot(s))]
+      : slots;
+
     // Pass 1: exact match
-    for (const slot of slots) {
+    for (const slot of orderedSlots) {
       if (!slot || slot.active === false) continue;
       const acc = slot.account || slot.phone;
       if (!acc || !String(acc).trim()) continue;
@@ -283,7 +303,7 @@ function findVerifiedSlot(platform, preferredBank, creditedIdentifier) {
     }
 
     // Pass 2: masked or suffix pattern match
-    for (const slot of slots) {
+    for (const slot of orderedSlots) {
       if (!slot || slot.active === false) continue;
       const acc = slot.account || slot.phone;
       if (!acc || !String(acc).trim()) continue;
@@ -347,18 +367,20 @@ function deductBankDepositLimit(platform, bank, accountNumber, amount, fallbackA
   if (amt <= 0) return null;
 
   const fullData = readJSON('bank_accounts.json') || {};
-  if (!fullData[p]) return null;
-
   const isCbeFamily = (b === 'cbe' || b === 'cbeagent');
   const isEbirrFamily = (b === 'ebirr' || b === 'siinqee');
   const isTelebirr = (b === 'telebirr');
+  if (!fullData[p]) {
+    if (!isTelebirr) return null;
+    fullData[p] = {};
+  }
 
   let slot = null;
   let slotBank = b;
 
   // Search by verified account / phone using slot resolution
   if (accountNumber && (/\d/.test(String(accountNumber)) || String(accountNumber).includes('*'))) {
-    const found = findVerifiedSlot(p, b, accountNumber);
+    const found = findVerifiedSlot(p, b, accountNumber, fallbackAccount || accountNumber);
     if (found) {
       slot = found.slot;
       slotBank = found.bank;
@@ -366,7 +388,7 @@ function deductBankDepositLimit(platform, bank, accountNumber, amount, fallbackA
   }
 
   if (!slot && fallbackAccount && (/\d/.test(String(fallbackAccount)) || String(fallbackAccount).includes('*'))) {
-    const foundFb = findVerifiedSlot(p, b, fallbackAccount);
+    const foundFb = findVerifiedSlot(p, b, fallbackAccount, fallbackAccount);
     if (foundFb) {
       slot = foundFb.slot;
       slotBank = foundFb.bank;
@@ -378,7 +400,7 @@ function deductBankDepositLimit(platform, bank, accountNumber, amount, fallbackA
     const agKey = normalizeAgent(assignedAgent);
     if (isTelebirr) {
       const numData = readJSON('numbers.json') || {};
-      const numSlots = (numData[p] && Array.isArray(numData[p].numbers)) ? numData[p].numbers : [];
+      const numSlots = getNumbersArrayForPlatform(numData, p);
       slot = numSlots.find(n => normalizeAgent(n.connectedAgent) === agKey);
     } else {
       let slots = Array.isArray(fullData[p][b]) ? fullData[p][b] : [];
@@ -521,10 +543,14 @@ function deductBankDepositLimit(platform, bank, accountNumber, amount, fallbackA
     slot.initialLimit = init;
     slot.remainingLimit = newRem;
 
-    if (isTelebirr) {
+    if (isTelebirr || slotBank === 'telebirr') {
       const numData = readJSON('numbers.json') || {};
-      if (numData[p] && Array.isArray(numData[p].numbers)) {
-        const found = numData[p].numbers.find(n => n.id === slot.id || n.phone === slot.phone);
+      const targetNumList = getNumbersArrayForPlatform(numData, p);
+      if (targetNumList.length > 0) {
+        const found = targetNumList.find(n =>
+          (slot.id !== undefined && slot.id !== null && n.id === slot.id) ||
+          (slot.phone && n.phone && normalizePhone(n.phone) === normalizePhone(slot.phone))
+        );
         if (found) {
           found.initialLimit = init;
           found.remainingLimit = newRem;
